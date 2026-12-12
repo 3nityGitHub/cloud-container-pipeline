@@ -30,6 +30,7 @@ pipeline {
       }
     }
     stage('Push') {
+      when { branch 'main' }
       steps {
         withCredentials([
           string(credentialsId: 'aws-ecr-access-key-id',     variable: 'AWS_ACCESS_KEY_ID'),
