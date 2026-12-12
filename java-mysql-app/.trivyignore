@@ -1,0 +1,5 @@
+# Accepted risk (Week 7 triage, 9 Dec 2026). Review on Spring Boot 4 upgrade.
+# XsltView not used by this app.
+CVE-2026-47884
+# Server-Sent Events not used by this app.
+CVE-2026-47890
