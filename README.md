@@ -179,3 +179,54 @@ Real problems hit during the build, how each was diagnosed, and the fix.
 
 ## Tech
 AWS (EC2, EBS, security groups, Elastic IP) · Linux · Bash · Node.js / npm · Java / Gradle / Maven · Sonatype Nexus Repository · Docker · Docker Compose · MySQL · Git
+## CI pipeline (Jenkins)
+
+Every change to this repo is built, tested, scanned and — on `main` only — published to private ECR by a Jenkins pipeline defined as code in [`Jenkinsfile`](Jenkinsfile).
+
+### Pipeline stages
+
+| Stage | What happens | Fails when |
+|---|---|---|
+| **Checkout** | Pulls the commit that triggered the build | — |
+| **Build & test** | Multi-stage `docker build --platform linux/amd64`; Gradle runs the unit tests inside the build stage | A test fails or the build breaks — no image is produced |
+| **Scan** | Trivy `--severity HIGH,CRITICAL --exit-code 1`; consciously accepted CVEs listed with reasons in [`java-mysql-app/.trivyignore`](java-mysql-app/.trivyignore) | Any **new** HIGH/CRITICAL finding |
+| **Push** | Logs in to ECR and pushes `ci-<build>` — **`main` branch only** | Auth or registry error |
+| **post** | Logs out of ECR and deletes the local image, pass or fail | — |
+
+### Evidence
+
+| Test | Result |
+|---|---|
+| Green run | Build #2: all stages passed; `ci-2` pushed to ECR |
+| Gate test | Removed `CVE-2026-47884` from `.trivyignore` → **Scan red, Push skipped, no `ci-3` in ECR**. Reverted with `git revert` so the test stays in history. |
+| Multibranch | `feature/ci-test` built and scanned; `Stage "Push" skipped due to when conditional`. `main` pushed. |
+
+![Green pipeline](docs/jenkins-green.png)
+![Release blocked by the scan gate](docs/jenkins-blocked-by-scan.png)
+
+### Jenkins setup
+
+- **Jenkins 2.541.3 LTS** in Docker on my Mac, with data in a `jenkins_home` volume.
+- Custom image [`jenkins/Dockerfile`](jenkins/Dockerfile), **pinned** to `2.541.3-lts-jdk17`, adding the Docker CLI + buildx, AWS CLI v2 and Trivy `0.76.2`. Runs as the **non-root** `jenkins` user.
+- Builds use the host's Docker daemon through `/var/run/docker.sock` (Docker-outside-of-Docker), with `--group-add 0` instead of running Jenkins as root.
+
+> **Trade-off, stated plainly:** access to the Docker socket is effectively root on the host. Acceptable for a single-user laptop lab; in production builds would run on isolated, disposable agents or a daemonless builder (Kaniko / BuildKit), never on the controller.
+
+### Credentials — least privilege
+
+- Dedicated IAM user `jenkins-ecr-push` with an **inline policy scoped to this one repository ARN**: upload and push only — no delete, no other repos. `ecr:GetAuthorizationToken` is the only `"*"` action, because AWS doesn't allow scoping it.
+- Keys live only in the **Jenkins credentials store** (`aws-ecr-access-key-id`, `aws-ecr-secret-access-key`), injected with `withCredentials` and masked in logs.
+- Shell steps use **single quotes**, so the shell — not Groovy — expands secrets, and they can't leak into the command string.
+- A laptop Jenkins has no role to assume, so a scoped key is the honest option here. On EC2 I'd use an instance role (as in the Week 7 deploy); on GitHub Actions, OIDC.
+
+### Incident: build failed with `read-only file system`
+
+The first run died mid-scan. Docker's virtual disk had filled (Mac at 98%, 3.6 GB free) and Docker switched it to read-only. Restarted Docker Desktop, then reclaimed **~14 GB** safely — build cache (10.8 GB → 0), an old buildx builder, a stale minikube volume and orphaned anonymous volumes — while keeping `jenkins_home` and the MySQL data volume. Free disk went 3.6 GB → 22 GB, and the rerun passed.
+
+### Follow-ups
+
+- [ ] **Tag collision:** each job counts builds from 1, so two jobs can both produce `ci-1`. Enable **ECR tag immutability** and switch to semantic versions (Week 9).
+- [ ] Trigger builds automatically from GitHub webhooks (Week 9).
+- [ ] Move builds off the controller onto agents; 0 executors on the built-in node.
+- [ ] Quieten apt output in the app Dockerfile (`DEBIAN_FRONTEND=noninteractive`, `apt-get -qq`).
+- [ ] Clear Gradle deprecation warnings before Gradle 9.
