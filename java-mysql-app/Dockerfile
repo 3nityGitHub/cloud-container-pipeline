@@ -7,6 +7,7 @@ RUN gradle build --no-daemon
 # ---- Stage 2: run ----
 FROM eclipse-temurin:17-jre
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+RUN rm -f /usr/bin/pebble
 WORKDIR /app
 RUN useradd -r appuser
 COPY --from=build /app/build/libs/*.jar app.jar
