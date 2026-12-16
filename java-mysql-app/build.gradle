@@ -10,7 +10,7 @@ ext['spring-framework.version'] = '6.2.19'
 ext['jackson-bom.version'] = '2.21.7'
 
 group 'com.example'
-version = '1.8.0'
+version = '1.8.1'
 
 java {
     toolchain {
