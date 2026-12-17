@@ -230,3 +230,81 @@ The first run died mid-scan. Docker's virtual disk had filled (Mac at 98%, 3.6 G
 - [ ] Move builds off the controller onto agents; 0 executors on the built-in node.
 - [ ] Quieten apt output in the app Dockerfile (`DEBIAN_FRONTEND=noninteractive`, `apt-get -qq`).
 - [ ] Clear Gradle deprecation warnings before Gradle 9.
+## Automated releases (Week 9)
+
+A `git push` to `main` now produces a versioned, scanned image in ECR and records that version in Git — with no clicks. Pipeline logic lives in a separate, versioned [Jenkins Shared Library](https://github.com/3nityGitHub/jenkins-shared-library).
+
+### How a release happens
+
+```
+git push
+  -> GitHub webhook (HMAC-signed with a shared secret)
+  -> smee relay (outbound connection from my Mac; Jenkins never exposed)
+  -> Jenkins /github-webhook/  -> GitHub Branch Source picks the branch
+  -> Loading library talium-shared-lib@v1.0.0
+  -> CI-commit guard        stop if the last commit says [ci skip]
+  -> Version                main: bump PATCH in build.gradle (1.8.1 -> 1.8.2)
+                            branches: 0.0.0-<branch>-<build>, never pushed
+  -> Build & test           multi-stage docker build; Gradle runs the tests
+  -> Scan                   Trivy HIGH/CRITICAL gate
+  -> Push                   x.y.z to ECR (immutable tags) - main only
+  -> Commit version         "ci: release x.y.z [ci skip]" pushed back to main
+       -> webhook fires again -> guard sees [ci skip] -> NOT_BUILT (no loop)
+```
+
+### Evidence
+
+| Capability | Proof |
+|---|---|
+| **Tag immutability** | `ImageTagAlreadyExistsException: The image tag '1.7' already exists … cannot be overwritten because the tag is immutable.` |
+| **Caught a real collision** | The new Multibranch `main` job reached build #2 and tried to push `ci-2` — already taken by the old job. ECR rejected it instead of overwriting a release. |
+| **Webhook trigger** | Builds show *"Push event to branch main"*, not *"Started by user"*. |
+| **Auto-versioning** | `1.8.0 → 1.8.1 → 1.8.2`; each version is in ECR and committed by `jenkins-ci`. |
+| **No CI loop** | Each `ci: release … [ci skip]` commit triggers a build that ends **NOT_BUILT** at the guard. |
+| **Shared library** | Console: `Loading library talium-shared-lib@v1.0.0` → checked out `a0ddfa0`, the commit the tag points to. |
+| **DRY** | Moving to the library: **+12 / −45 lines** in the Jenkinsfile; no shell code left in it. |
+
+```
+ac9a550 ci: release 1.8.2 [ci skip]
+1cf739e Week 9: Jenkinsfile uses talium-shared-lib@v1.0.0
+f376381 ci: release 1.8.1 [ci skip]
+0ba6d14 Remove unused pebble binary (5 HIGH Go stdlib CVEs, caught by scan gate)
+2c6b2cc Week 9: semantic versioning with commit-back and CI-loop guard
+```
+
+![Versioned release followed by a skipped CI build](docs/version-and-no-loop.png)
+![Immutability blocking a duplicate tag](docs/immutability-blocked-ci-2.png)
+![Webhook delivery](docs/webhook-delivery.png)
+![Shared library loaded at the pinned tag](docs/shared-library-loaded.png)
+
+### Why a shared library (DRY pipelines)
+
+Build, scan, push-to-ECR, version bump and commit-back are steps in `jenkins-shared-library/vars/`. Any service's Jenkinsfile imports them with `@Library('talium-shared-lib@v1.0.0') _` and becomes configuration only. Fix a step once → every pipeline gets it on its next library upgrade.
+
+- **Pinned to a tag**, like an image: a library change can't silently break every pipeline; consumers upgrade on purpose via PR.
+- **Trusted global library** — runs outside the Groovy sandbox with full Jenkins rights, so its repo is the most sensitive code in CI: changes go through PRs.
+- **Groovy orchestrates, shell does the work** — the version bump is a real script in `resources/`, loaded with `libraryResource`. Secrets only ever reach `sh` through single quotes + `withCredentials`/`withEnv`, so Jenkins masks them (`https://3nityGithub:****@github.com/…` in the log).
+
+### Security choices
+
+- **Webhook secret** — GitHub signs every payload with HMAC-SHA256; Jenkins rejects anything unsigned or mis-signed.
+- **Relay, not a tunnel** — the smee client connects outbound and replays events locally; the Jenkins login page is never on the internet. Dev only — production Jenkins gets a real HTTPS endpoint.
+- **Fine-grained GitHub token** — one repository; Contents (read/write), Commit statuses (read/write), Metadata; 90-day expiry.
+- **Commit-back only on `main`**, after a successful push — Git never records a version that isn't in ECR.
+
+### Incidents found and fixed this week
+
+| Incident | Cause | Fix |
+|---|---|---|
+| Webhook returned **405** | smee-client v5 stripped the trailing slash; Jenkins 302-redirected to `/github-webhook/` and the client re-sent the request as **GET** | Pinned `smee-client@2`, which keeps the path → **200** |
+| Release **blocked by the scan gate** | 5 new HIGH Go stdlib CVEs (CVE-2026-97044, -97047, -97048, -97049, -97053) in `/usr/bin/pebble` in the base image — published between two builds | Confirmed it wasn't installed by apt and isn't the entrypoint; **removed the unused binary** (`RUN rm -f /usr/bin/pebble`) instead of suppressing the findings |
+| Versioned build would break the Dockerfile | `COPY *-SNAPSHOT.jar` stops matching once the version is `1.8.x`; Spring Boot also builds a second "plain" JAR | `jar { enabled = false }` + `COPY … *.jar` |
+| Bump-script test: `Operation not permitted` | Test file copied in by `docker cp` was root-owned in sticky-bit `/tmp`; `sed -i` can't rename over it | Test on a `jenkins`-owned copy — not an issue in the real workspace |
+
+### Follow-ups
+
+- [ ] Branch protection + required PR review on `jenkins-shared-library`
+- [ ] ECR lifecycle policy for the legacy `ci-*` tags and untagged layers (Week 29)
+- [ ] Production webhook endpoint (HTTPS, allow-listed) instead of a relay
+- [ ] Replace the GitHub token and AWS keys with short-lived identities (Week 27)
+- [ ] Consider tag-derived versions (`git describe`) to avoid commit-back entirely
